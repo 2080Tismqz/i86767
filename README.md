@@ -1,5 +1,7 @@
 # i86767
 
+[简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md)
+
 Verilog 写的 x87 浮点协处理器，带 8 个 80 位栈寄存器。软核可以直连，独立 FPGA 可以走 SPI。
 
 ## 仿真
