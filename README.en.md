@@ -32,6 +32,24 @@ Add the Verilog files in `rtl/` to your project and add that directory to the in
 - **SPI** — Instantiate `i86767_spi`. Use mode 0, MSB first, eight bytes per frame. Allow at least five core clock cycles for each SCLK half-period, chip-select setup and hold, and the gap between frames. See [host.py](examples/host.py) for the frame format.
 - **Host** — Set `ADDR_W` to 20 for 8086/8088, 24 for 286 or 32 for 386 through Pentium. The host handles ESC decoding, address checks, memory access, WAIT and exceptions. Physical CPUs need adapter logic.
 
+## Measured performance and comparison
+
+Routed on XC7Z020-2 at 40 MHz (`WNS = +4.22 ns`): **15,676 Slice LUTs, 16 DSP48E1, 1 BRAM**. Measured board throughput: `FADD+FMUL` **10.93 MFLOPS**, `FDIV+FSQRT+FADD` **1.41 MFLOPS**, `FPTAN+FPATAN` **404 Kops/s**, `FDIV (PC=24b)` **2.00 Mops/s**.
+
+Comparison against other open-source FPGA x87 FPUs:
+
+| Metric | `i86767` (standalone, 40 MHz board) | `TetriumDX` FPU (~75–85 MHz) | `z486` FPU (EU3) |
+|---|---|---|---|
+| Form | Standalone IP (native bus / SPI) | Tightly coupled in 8-stage CPU | Tightly coupled in CPU |
+| Precision | Full 80-bit (64-bit sig, 0-ULP div/sqrt, BCD + transcendentals) | Full 80-bit (BCD + transcendentals) | 53-bit double subset (for DOS 3D games) |
+| Area | 15,676 LUTs + 16 DSP + 1 BRAM (XC7Z020) | ~3.7k ALMs + 9 DSP + 16 M10K (Cyclone V, BRAM microcode) | ~5.1k ALMs (Cyclone V) |
+| `FADD` / `FMUL` (reg) | ~3.6 cycles | 4 cycles | — |
+| `FDIV` (64b / 53b / 24b) | **53 / 47 / 33 cycles** (Radix-4) | 69 / 58 / 29 cycles (Radix-2) | — |
+| `FSQRT` (64b / 53b / 24b) | **38 / 33 / 18 cycles** (Radix-4) | 68 / 57 / 28 cycles (Radix-2) | — |
+| `FPTAN` + `FPATAN` | **~99 cycles/pair** (incl. loop) | 262 cycles/pair (103 + 159 avg) | — |
+
+Per clock, `i86767` takes fewer cycles on `FDIV`, `FSQRT`, and `FPTAN`/`FPATAN` thanks to Radix-4 div/sqrt and a 16-DSP multiplier array. `TetriumDX` trades BRAM microcode and dual-copy BRAM register storage for roughly one-third the LUT count and runs at CPU clock (~85 MHz), making its wall-clock time ~1.2×–2.4× faster.
+
 Environment saves use the real-mode layout. Precise exception restart and transcendental rounding are incomplete.
 
 [AGPL-3.0-only](LICENSE)
