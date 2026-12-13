@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 // i86767_conv.v - IEEE-754 80-bit Extended Precision Format Converter (rev 2.4 slim)
 // Supports FP32, FP64, INT16/32/64, and 18-digit Packed BCD80 <-> FP80
 // rev 2.4: all wide variable shifters / CLZ replaced by serial shift-by-1/8 loops,

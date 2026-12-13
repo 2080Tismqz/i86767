@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 // i86767_arith.v - IEEE-754 80-bit Extended Precision Arithmetic Engine
 // Operations: ADD, SUB, MUL, DIV, SQRT, CMP, RNDINT, SCALE, XTRACT, FPREM
 `timescale 1ns/1ps
@@ -6,6 +5,9 @@
 module i86767_arith (
     input  wire        clk,
     input  wire        rst_n,
+    input wire ratio_req, ratio_sign,
+    input wire [67:0] ratio_num, ratio_den,
+    input wire signed [16:0] ratio_exp,
     input  wire        start,
     input  wire [3:0]  op,
     input  wire [1:0]  rc,       // Rounding Control: 00=RN, 01=-Inf, 10=+Inf, 11=RZ
@@ -45,21 +47,6 @@ localparam [3:0]
     ARITH_PREM   = 4'd9,
     ARITH_PREM1  = 4'd10,
     ARITH_UCMP   = 4'd11;
-
-function automatic [6:0] clz67(input [66:0] val);
-    integer k;
-    reg found;
-    begin
-        clz67 = 7'd67;
-        found = 1'b0;
-        for (k = 66; k >= 0; k = k - 1) begin
-            if (!found && val[k]) begin
-                clz67 = 7'd66 - k[6:0];
-                found = 1'b1;
-            end
-        end
-    end
-endfunction
 
 function automatic [6:0] clz64(input [63:0] val);
     integer k;
@@ -107,7 +94,9 @@ localparam [3:0]
     S_DIV_LOOP = 4'd6,
     S_SQRT_LOOP= 4'd7,
     S_PREM_LOOP= 4'd8,
-    S_NORM_RND = 4'd9;
+    S_NORM_RND = 4'd9,
+    S_UNPACK   = 4'd11,
+    S_RINT     = 4'd12;
 
 reg [3:0]  state;
 reg [3:0]  cur_op;
@@ -127,11 +116,12 @@ reg signed [16:0] res_exp;
 reg [67:0] res_sig; // [67]=overflow bit, [66]=int bit, [65:3]=frac, [2]=G, [1]=R, [0]=S
 
 // Normalization pipeline registers (breaks 34.8 ns S_NORM_RND path for 40 MHz)
+reg underflow_pending;
 reg [66:0]        norm67_r;
 reg signed [16:0] exp_n_r;
 
 // DIV datapath
-reg [67:0] div_rem;
+reg [68:0] div_rem;
 reg [67:0] div_den;
 reg [66:0] div_quot;
 reg [6:0]  cnt;
@@ -166,16 +156,24 @@ wire        ub_inf  = (ub_exp == 15'h7FFF) && (ub_sig[62:0] == 63'd0);
 wire        ub_nan  = (ub_exp == 15'h7FFF) && (ub_sig[62:0] != 63'd0);
 wire        ub_snan = ub_nan && !ub_sig[62];
 
-// Normalize subnormals / unnormals combinationally on unpack
-wire [6:0]  ua_lz   = clz64(ua_sig);
-wire [63:0] ua_mnorm= (ua_zero || ua_inf || ua_nan) ? ua_sig : (ua_sig << ua_lz);
-wire signed [16:0] ua_enorm = (ua_exp == 15'd0) ? (17'sd1 - $signed({10'd0, ua_lz}))
-                                                : ($signed({2'b00, ua_exp}) - $signed({10'd0, ua_lz}));
+// The FPU keeps in_a, in_b, op and CW stable until done. Normal values
+// dispatch immediately. Only an unnormal significand takes the slow path.
+wire norm_a = !ua_sig[63] && |ua_sig && !ua_nan && !ua_inf;
+wire norm_b = !ub_sig[63] && |ub_sig && !ub_nan && !ub_inf;
+wire [63:0] ua_mnorm = state == S_UNPACK ? ma : ua_sig;
+wire [63:0] ub_mnorm = state == S_UNPACK ? mb : ub_sig;
+wire signed [16:0] ua_enorm = state == S_UNPACK ? ea : ua_exp == 0 ? 17'sd1 : {2'b00,ua_exp};
+wire signed [16:0] ub_enorm = state == S_UNPACK ? eb : ub_exp == 0 ? 17'sd1 : {2'b00,ub_exp};
 
-wire [6:0]  ub_lz   = clz64(ub_sig);
-wire [63:0] ub_mnorm= (ub_zero || ub_inf || ub_nan) ? ub_sig : (ub_sig << ub_lz);
-wire signed [16:0] ub_enorm = (ub_exp == 15'd0) ? (17'sd1 - $signed({10'd0, ub_lz}))
-                                                : ($signed({2'b00, ub_exp}) - $signed({10'd0, ub_lz}));
+// FRNDINT uses a fixed-point mask instead of a right/round/left barrel chain.
+// The ROM output is registered and is only consumed in S_RINT.
+(* rom_style = "block" *) reg [63:0] int_masks [0:63];
+reg [63:0] int_mask;
+integer mask_i;
+initial for (mask_i=0; mask_i<64; mask_i=mask_i+1)
+    int_masks[mask_i] = 64'hffffffffffffffff << (63-mask_i);
+wire [5:0] mask_index = ua_enorm[5:0] + 6'd1;
+always @(posedge clk) int_mask <= int_masks[mask_index];
 
 // Shared 32x32 multiplier operand mux (4-cycle sequential 64x64)
 assign mul_a64 = ma;
@@ -254,8 +252,27 @@ always @(posedge clk) begin
         done <= 1'b0;
 
         case (state)
-        S_IDLE: begin
-            if (start) begin
+        S_IDLE, S_UNPACK: begin
+            if (state == S_IDLE && ratio_req) begin
+                cur_pc <= 2'b11;
+                cur_rc <= 2'b00;
+                flag_pe <= 0;
+                res_exp <= ratio_exp;
+                res_sign <= ratio_sign;
+                div_rem <= {1'b0,ratio_num};
+                div_den <= ratio_den;
+                div_quot <= 0;
+                cnt <= 67;
+                state <= S_DIV_LOOP;
+            end else if (state == S_IDLE && start && (norm_a || norm_b)) begin
+                ma <= ua_sig; mb <= ub_sig;
+                ea <= ua_enorm; eb <= ub_enorm;
+                state <= S_UNPACK;
+            end else if (state == S_UNPACK && ((norm_a && !ma[63]) || (norm_b && !mb[63]))) begin
+                if (norm_a && !ma[63]) begin ma <= {ma[62:0],1'b0}; ea <= ea-17'sd1; end
+                if (norm_b && !mb[63]) begin mb <= {mb[62:0],1'b0}; eb <= eb-17'sd1; end
+            end else if (start || state == S_UNPACK) begin
+                state <= S_IDLE;
                 flag_ie <= 1'b0;
                 flag_ze <= 1'b0;
                 flag_oe <= 1'b0;
@@ -443,10 +460,8 @@ always @(posedge clk) begin
                         out_res <= in_a;
                         done    <= 1'b1;
                     end else begin : blk_rndint
-                        integer eu, rsh;
-                        reg [63:0] int_part;
-                        reg        g, r, s, inc;
-                        reg [64:0] rounded;
+                        integer eu;
+                        reg g, r, s, inc;
                         eu = ua_enorm - 16383;
                         if (eu >= 63) begin
                             out_res <= {ua_sign, ua_enorm[14:0], ua_mnorm};
@@ -464,23 +479,7 @@ always @(posedge clk) begin
                             out_res <= inc ? {ua_sign, 15'h3FFF, 64'h8000000000000000} : {ua_sign, 79'd0};
                             done <= 1'b1;
                         end else begin
-                            rsh = 63 - eu;
-                            int_part = ua_mnorm >> rsh;
-                            g = (rsh >= 1) ? ua_mnorm[rsh - 1] : 1'b0;
-                            r = (rsh >= 2) ? ua_mnorm[rsh - 2] : 1'b0;
-                            s = (rsh >= 3) ? |(ua_mnorm & ((64'd1 << (rsh - 2)) - 64'd1)) : 1'b0;
-                            inc = round_inc(ua_sign, rc, int_part[0], g, r, s);
-                            rounded = {1'b0, int_part} + {64'd0, inc};
-                            flag_pe <= g | r | s;
-                            if (rounded[64]) begin
-                                res_sign <= ua_sign;
-                                res_exp  <= ua_enorm + 17'sd1;
-                                res_sig  <= {1'b0, 64'h8000000000000000, 3'b000};
-                                state    <= S_NORM_RND;
-                            end else begin
-                                out_res <= {ua_sign, ua_enorm[14:0], (rounded[63:0] << rsh)};
-                                done    <= 1'b1;
-                            end
+                            state <= S_RINT;
                         end
                     end
                 end
@@ -515,8 +514,8 @@ always @(posedge clk) begin
                         end else if (eb_unb >= 16) begin
                             scale_val = ub_sign ? -32'sd100000 : 32'sd100000;
                         end else begin
-                            sh_b = 63 - eb_unb;
-                            scale_val = $signed({16'd0, (ub_mnorm >> sh_b)});
+                            sh_b = 15 - eb_unb;
+                            scale_val = $signed({16'd0, (ub_mnorm[63:48] >> sh_b[3:0])});
                             if (ub_sign) scale_val = -scale_val;
                         end
                         new_exp = $signed({{15{ua_enorm[16]}}, ua_enorm}) + scale_val;
@@ -616,6 +615,22 @@ always @(posedge clk) begin
                 default: done <= 1'b1;
                 endcase
             end
+        end
+
+        S_RINT: begin : blk_rint
+            reg [63:0] unit_bit;
+            reg [64:0] rounded;
+            reg guard_bit, sticky_bit, inc;
+            unit_bit = int_mask & ~(int_mask << 1);
+            guard_bit = |(ma & (unit_bit >> 1));
+            sticky_bit = |(ma & ~{1'b1,int_mask[63:1]});
+            inc = round_inc(sa, cur_rc, |(ma & unit_bit), guard_bit, 1'b0, sticky_bit);
+            rounded = {1'b0, ma & int_mask} + (inc ? {1'b0,unit_bit} : 65'd0);
+            out_res <= rounded[64] ? {sa, ea[14:0]+15'd1, 64'h8000000000000000}
+                                   : {sa, ea[14:0], rounded[63:0]};
+            flag_pe <= guard_bit | sticky_bit;
+            done <= 1'b1;
+            state <= S_IDLE;
         end
 
         S_ADD_EXEC: begin : blk_add_exec
@@ -720,41 +735,19 @@ always @(posedge clk) begin
                     end
                 end
                 state <= S_NORM_RND;
-            end else if (cnt == 7'd1) begin : blk_div_step1
-                reg [67:0] r1;
-                reg        q1;
-                if (div_rem >= div_den) begin
-                    r1 = div_rem - div_den;
-                    q1 = 1'b1;
-                end else begin
-                    r1 = div_rem;
-                    q1 = 1'b0;
-                end
-                div_quot <= {div_quot[65:0], q1};
-                div_rem  <= {r1[66:0], 1'b0};
-                cnt      <= 7'd0;
-            end else begin : blk_div_step2
-                // Exact Radix-4 (2-bit/cycle restoring division, 34 cycles total)
-                reg [67:0] r1, rem1, r2;
-                reg        q1, q2;
-                if (div_rem >= div_den) begin
-                    r1 = div_rem - div_den;
-                    q1 = 1'b1;
-                end else begin
-                    r1 = div_rem;
-                    q1 = 1'b0;
-                end
-                rem1 = {r1[66:0], 1'b0};
-                if (rem1 >= div_den) begin
-                    r2 = rem1 - div_den;
-                    q2 = 1'b1;
-                end else begin
-                    r2 = rem1;
-                    q2 = 1'b0;
-                end
-                div_quot <= {div_quot[64:0], q1, q2};
-                div_rem  <= {r2[66:0], 1'b0};
-                cnt      <= cnt - 7'd2;
+            end else begin : blk_div_step
+                // Use the borrow bit for each restoring step. A Q4.64
+                // divisor needs 68 bits plus one for the shifted remainder.
+                reg [69:0] d1, d2;
+                reg [68:0] r1, r2;
+                d1 = {1'b0,div_rem} - {2'b0,div_den};
+                r1 = {d1[69] ? div_rem[67:0] : d1[67:0],1'b0};
+                d2 = {1'b0,r1} - {2'b0,div_den};
+                r2 = {d2[69] ? r1[67:0] : d2[67:0],1'b0};
+                div_rem <= cnt == 1 ? r1 : r2;
+                div_quot <= cnt == 1 ? {div_quot[65:0],~d1[69]} :
+                                       {div_quot[64:0],~d1[69],~d2[69]};
+                cnt <= cnt == 1 ? 0 : cnt - 7'd2;
             end
         end
 
@@ -854,7 +847,7 @@ always @(posedge clk) begin
         end
 
         S_NORM_RND: begin : blk_norm_stage1
-            reg [6:0] lz;
+            underflow_pending <= 0;
             // Stage 1: Normalize res_sig[67:0] -> norm67_r[66] == 1
             if (res_sig[67]) begin
                 norm67_r <= {res_sig[67:2], res_sig[1] | res_sig[0]};
@@ -865,10 +858,17 @@ always @(posedge clk) begin
                 done     <= 1'b1;
                 state    <= S_IDLE;
             end else begin
-                lz       = clz67(res_sig[66:0]);
-                norm67_r <= res_sig[66:0] << lz;
-                exp_n_r  <= res_exp - $signed({10'd0, lz});
-                state    <= S_RND_OUT;
+                if (res_sig[66]) begin
+                    norm67_r <= res_sig[66:0];
+                    exp_n_r <= res_exp;
+                    state <= S_RND_OUT;
+                end else if (res_sig[66:59] == 0) begin
+                    res_sig <= {1'b0,res_sig[58:0],8'd0};
+                    res_exp <= res_exp - 17'sd8;
+                end else begin
+                    res_sig <= {1'b0,res_sig[65:0],1'b0};
+                    res_exp <= res_exp - 17'sd1;
+                end
             end
         end
 
@@ -877,25 +877,21 @@ always @(posedge clk) begin
             reg        g, r, s, lsb, inc;
             reg [64:0] rounded;
             reg signed [16:0] exp_f;
-            reg [6:0]  sub_sh;
             reg [66:0] sub67;
 
-            // Stage 2: Gradual underflow + PC rounding + pack
-            if (exp_n_r <= 17'sd0) begin
-                if (17'sd1 - exp_n_r >= 17'sd67) begin
-                    sub67 = 67'd1;
-                    exp_f = 17'sd0;
+            // Shift only on underflow, retaining a sticky LSB at each step.
+            if (exp_n_r <= 17'sd0 && exp_n_r > -17'sd66) begin
+                if (exp_n_r <= -17'sd7) begin
+                    norm67_r <= {8'd0,norm67_r[66:9],|norm67_r[8:0]};
+                    exp_n_r <= exp_n_r + 17'sd8;
                 end else begin
-                    sub_sh   = 7'd1 - exp_n_r[6:0];
-                    sub67    = norm67_r >> sub_sh;
-                    sub67[0] = sub67[0] | |(norm67_r & ((67'd1 << sub_sh) - 67'd1));
-                    exp_f    = 17'sd0;
+                    norm67_r <= {1'b0,norm67_r[66:2],|norm67_r[1:0]};
+                    exp_n_r <= exp_n_r + 17'sd1;
                 end
+                underflow_pending <= 1'b1;
             end else begin
-                sub67 = norm67_r;
-                exp_f = exp_n_r;
-            end
-
+            sub67 = exp_n_r <= -17'sd66 ? 67'd1 : norm67_r;
+            exp_f = (underflow_pending || exp_n_r <= 0) ? 17'sd0 : exp_n_r;
             if (cur_pc == 2'b00) begin
                 sig64   = {sub67[66:43], 40'd0};
                 lsb     = sub67[43];
@@ -903,7 +899,6 @@ always @(posedge clk) begin
                 r       = sub67[41];
                 s       = |sub67[40:0];
                 inc     = round_inc(res_sign, cur_rc, lsb, g, r, s);
-                rounded = {1'b0, sig64} + (inc ? 65'h00000100_00000000 : 65'd0);
             end else if (cur_pc == 2'b10) begin
                 sig64   = {sub67[66:14], 11'd0};
                 lsb     = sub67[14];
@@ -911,7 +906,6 @@ always @(posedge clk) begin
                 r       = sub67[12];
                 s       = |sub67[11:0];
                 inc     = round_inc(res_sign, cur_rc, lsb, g, r, s);
-                rounded = {1'b0, sig64} + (inc ? 65'h00000000_00000800 : 65'd0);
             end else begin
                 sig64   = sub67[66:3];
                 lsb     = sub67[3];
@@ -919,11 +913,12 @@ always @(posedge clk) begin
                 r       = sub67[1];
                 s       = sub67[0];
                 inc     = round_inc(res_sign, cur_rc, lsb, g, r, s);
-                rounded = {1'b0, sig64} + {64'd0, inc};
             end
 
+            rounded = {1'b0,sig64} + (inc ? (cur_pc == 2'b00 ? 65'd1 << 40 :
+                cur_pc == 2'b10 ? 65'd1 << 11 : 65'd1) : 65'd0);
             flag_pe <= g | r | s;
-            if (exp_n_r <= 17'sd0 && (g | r | s))
+            if (exp_f == 0 && (g | r | s))
                 flag_ue <= 1'b1;
 
             if (rounded[64]) begin
@@ -951,6 +946,7 @@ always @(posedge clk) begin
             state <= S_IDLE;
         end
 
+        end
         default: state <= S_IDLE;
         endcase
     end

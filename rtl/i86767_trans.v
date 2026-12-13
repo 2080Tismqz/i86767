@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
-// i86767_trans.v - 80-bit Hardware Transcendental Engine for i86767
+// i86767_trans.v - 80-bit Hardware Transcendental Engine for i8087
 // Implements FPTAN, FPATAN, F2XM1, FYL2X, FYL2XP1 using 64-step CORDIC & BKM
 `timescale 1ns/1ps
 
@@ -21,9 +20,14 @@ module i86767_trans (
     output reg         flag_pe,
     output reg         flag_c2,
     // Shared 16-DSP pipelined 64x64 multiplier interface (3-cycle latency)
-    output wire [63:0] mul_a64,
-    output wire [63:0] mul_b64,
-    input  wire [127:0] mul_p128
+    output wire ratio_req, ratio_sign,
+    output wire [67:0] ratio_num, ratio_den,
+    output wire [16:0] ratio_exp,
+    input wire ratio_done, ratio_pe,
+    input wire [79:0] ratio_result,
+    input wire mul_overflow, mul_underflow,
+    output wire product_req,
+    output reg [79:0] mul_a, mul_b
 );
 
 `include "i86767_pkg.vh"
@@ -37,36 +41,6 @@ localparam [2:0]
     TRANS_FSIN    = 3'd5,
     TRANS_FCOS    = 3'd6,
     TRANS_FSINCOS = 3'd7;
-
-function automatic [6:0] clz64(input [63:0] val);
-    integer k;
-    reg found;
-    begin
-        clz64 = 7'd64;
-        found = 1'b0;
-        for (k = 63; k >= 0; k = k - 1) begin
-            if (!found && val[k]) begin
-                clz64 = 7'd63 - k[6:0];
-                found = 1'b1;
-            end
-        end
-    end
-endfunction
-
-function automatic [6:0] clz68(input [67:0] val);
-    integer k;
-    reg found;
-    begin
-        clz68 = 7'd68;
-        found = 1'b0;
-        for (k = 67; k >= 0; k = k - 1) begin
-            if (!found && val[k]) begin
-                clz68 = 7'd67 - k[6:0];
-                found = 1'b1;
-            end
-        end
-    end
-endfunction
 
 // Convert unsigned Q4.64 magnitude + sign to canonical FP80 (round-to-nearest-even)
 function automatic [79:0] q64_round(input sign, input [67:0] norm, input [6:0] lz);
@@ -136,8 +110,6 @@ localparam [4:0]
     T_LOG_LOOP   = 5'd6,
     T_MUL_0      = 5'd11,
     T_MUL_1      = 5'd7,
-    T_MUL_2      = 5'd8,
-    T_MUL_3      = 5'd9,
     T_ATAN_FIN   = 5'd10,
     T_F2X_FIN    = 5'd12,
     T_LOG_FIN    = 5'd13,
@@ -145,9 +117,11 @@ localparam [4:0]
     T_Q64_PACK   = 5'd15,
     T_DIV_NORM   = 5'd16,
     T_PK_NORM    = 5'd17,
-    T_MUL_NORM   = 5'd18,
     T_LOG_NORM   = 5'd19,
-    T_REDUCE     = 5'd20;
+    T_REDUCE     = 5'd20,
+    T_ATAN_NORM  = 5'd21,
+    T_ATAN_ALIGN = 5'd22,
+    T_DIV_ISSUE  = 5'd23;
 
 // Long reduction for 16 <= |x| < 2^63. Each step consumes one bit
 // of the quotient, keeping only the quadrant and a Q2.128 remainder.
@@ -177,22 +151,25 @@ reg        cos_sign_r;
 reg        q64_to_aux;
 reg        q64_cos_next;
 reg        atan_swap, atan_negx, atan_negy;
-reg        sh_phase;
-reg signed [71:0] sh_tmp;
+reg signed [16:0] atan_diff;
 reg        f2x_neg;
 reg        fyl2xp1_small;
 reg        q64_to_mul;
 reg        q64_set_pe;
 
 // Divider registers for FPTAN (sin/cos) & F2XM1 (neg)
-reg [69:0] div_rem, div_den;
-reg [67:0] div_quot;
+// A single radix-4 unit services x87 FDIV and Q4.64 ratios. Send all
+// 68 bits before rounding, independently of the user precision setting.
+assign ratio_req = state == T_DIV_ISSUE;
+assign ratio_num = bkm_m;
+assign ratio_den = bkm_acc;
+assign ratio_sign = res_sign;
 reg signed [16:0] div_exp;
+assign ratio_exp = div_exp;
 
 // Multiplier registers for FYL2X / FYL2XP1: res_fp80 = log_fp80 * in_b
-reg [79:0] mul_a, mul_b;
-reg        mul_sa, mul_sb;
-reg signed [16:0] mul_ea, mul_eb;
+// The arithmetic engine owns the 64x64 multiplier and the final rounder.
+assign product_req = (state == T_MUL_0);
 
 wire        ua_sign = in_a[79];
 wire [14:0] ua_exp  = in_a[78:64];
@@ -228,8 +205,8 @@ always @(*) begin
         T_IDLE:       lut_raddr = (op == TRANS_F2XM1 || op == TRANS_FYL2X || op == TRANS_FYL2XP1) ? 7'd64 : 7'd0;
         T_TAN_RED:    lut_raddr = 7'd0;
         T_PK_NORM:    lut_raddr = 7'd64; // FYL2XP1: keep log2 LUT[0] primed
-        T_TAN_CORDIC: lut_raddr = {1'b0, sh_phase ? (idx + 6'd1) : idx};
-        T_ATAN_LOOP:  lut_raddr = {1'b0, sh_phase ? (idx + 6'd1) : idx};
+        T_TAN_CORDIC: lut_raddr = {1'b0, idx + 6'd1};
+        T_ATAN_LOOP:  lut_raddr = {1'b0, idx + 6'd1};
         T_F2X_LOOP:   lut_raddr = {1'b1, idx + 6'd1};
         T_LOG_LOOP:   lut_raddr = {1'b1, idx + 6'd1};
         default:      lut_raddr = 7'd0;
@@ -242,23 +219,19 @@ end
 wire [71:0] atan_lut72 = {4'd0, lut_q};
 wire [67:0] log2_lut68 = lut_q;
 
-// Single shared 72-bit barrel right-shifter (replaces 3 wide shifters: cx>>>idx, cy>>>idx, bkm_m>>(idx+1))
-wire        sh_is_bkm = (state == T_F2X_LOOP) || (state == T_LOG_LOOP);
-wire signed [71:0] sh_in = sh_is_bkm ? $signed({4'd0, bkm_m}) : (sh_phase ? cy : cx);
-wire [6:0]  sh_amt    = sh_is_bkm ? ({1'b0, idx} + 7'd1) : {1'b0, idx};
-wire signed [71:0] shared_sh_out = sh_in >>> sh_amt;
-// Rotation and vectoring share the same three add/subtract lanes.
+// One angle per clock. The vector Y lane also aligns the smaller
+// atan operand and shifts BKM terms when rotation is inactive.
+wire sh_is_bkm = state == T_F2X_LOOP || state == T_LOG_LOOP;
+wire signed [71:0] sh_in = sh_is_bkm ? $signed({4'd0,bkm_m}) : cy;
+wire [6:0] sh_amt = sh_is_bkm ? {1'b0,idx}+7'd1 :
+                    state == T_ATAN_ALIGN ? cnt : {1'b0,idx};
+wire signed [71:0] shift_y = sh_in >>> sh_amt;
+wire signed [71:0] shift_x = cx >>> idx;
 wire rotate_sub = state == T_ATAN_LOOP ? cy[71] : !cz[71];
-(* use_dsp = "yes" *) wire signed [71:0] cordic_x;
-(* use_dsp = "yes" *) wire signed [71:0] cordic_y;
-(* use_dsp = "yes" *) wire signed [71:0] cordic_z;
-assign cordic_x = rotate_sub ? cx - shared_sh_out : cx + shared_sh_out;
-assign cordic_y = rotate_sub ? cy + sh_tmp : cy - sh_tmp;
-assign cordic_z = rotate_sub ? cz - $signed(atan_lut72) : cz + $signed(atan_lut72);
-wire        [67:0] bkm_m_sh      = shared_sh_out[67:0];
-
-assign mul_a64 = mul_a[63:0];
-assign mul_b64 = mul_b[63:0];
+wire signed [71:0] cordic_x = cx + (shift_y ^ {72{rotate_sub}}) + rotate_sub;
+wire signed [71:0] cordic_y = cy + (shift_x ^ {72{!rotate_sub}}) + !rotate_sub;
+wire signed [71:0] cordic_z = cz + (atan_lut72 ^ {72{rotate_sub}}) + rotate_sub;
+wire [67:0] bkm_m_sh = shift_y[67:0];
 
 always @(posedge clk) begin
     if (!rst_n) begin
@@ -295,22 +268,13 @@ always @(posedge clk) begin
         atan_swap  <= 1'b0;
         atan_negx  <= 1'b0;
         atan_negy     <= 1'b0;
-        sh_phase      <= 1'b0;
-        sh_tmp        <= 72'sd0;
         f2x_neg       <= 1'b0;
         fyl2xp1_small <= 1'b0;
         q64_to_mul    <= 1'b0;
         q64_set_pe    <= 1'b0;
-        div_rem    <= 70'd0;
-        div_den    <= 70'd0;
-        div_quot   <= 68'd0;
         div_exp    <= 17'sd0;
         mul_a      <= 80'd0;
         mul_b      <= 80'd0;
-        mul_sa     <= 1'b0;
-        mul_sb     <= 1'b0;
-        mul_ea     <= 17'sd0;
-        mul_eb     <= 17'sd0;
     end else begin
         done <= 1'b0;
 
@@ -328,7 +292,6 @@ always @(posedge clk) begin
                 fyl2xp1_small <= 1'b0;
                 q64_to_aux    <= 1'b0;
                 q64_cos_next  <= 1'b0;
-                sh_phase      <= 1'b0;
 
                 case (op)
                 TRANS_FPTAN,
@@ -404,31 +367,15 @@ always @(posedge clk) begin
                         out_res <= ua_sign ? {ub_sign, FP80_PI[78:0]} : {ub_sign, 79'd0};
                         done    <= 1'b1;
                     end else begin : blk_atan_init
-                        reg [6:0] lz_a, lz_b;
-                        reg [63:0] ma, mb;
-                        reg signed [16:0] ea, eb, ediff;
-                        lz_a = clz64(ua_sig);
-                        lz_b = clz64(ub_sig);
-                        ma = ua_sig << lz_a;
-                        mb = ub_sig << lz_b;
-                        ea = (ua_exp == 15'd0) ? (17'sd1 - $signed({10'd0, lz_a})) : ($signed({2'b0, ua_exp}) - $signed({10'd0, lz_a}));
-                        eb = (ub_exp == 15'd0) ? (17'sd1 - $signed({10'd0, lz_b})) : ($signed({2'b0, ub_exp}) - $signed({10'd0, lz_b}));
                         atan_negx <= ua_sign;
                         atan_negy <= ub_sign;
-                        if (ea > eb || (ea == eb && ma >= mb)) begin
-                            atan_swap <= 1'b0; // |x| >= |y|
-                            ediff = ea - eb;
-                            cx <= $signed({7'd0, ma, 1'b0}); // [64] = 1
-                            cy <= (ediff >= 17'sd65) ? 72'sd0 : $signed({7'd0, mb, 1'b0} >> ediff[6:0]);
-                        end else begin
-                            atan_swap <= 1'b1; // |y| > |x|
-                            ediff = eb - ea;
-                            cx <= $signed({7'd0, mb, 1'b0});
-                            cy <= (ediff >= 17'sd65) ? 72'sd0 : $signed({7'd0, ma, 1'b0} >> ediff[6:0]);
-                        end
-                        cz    <= 72'sd0;
-                        idx   <= 6'd0;
-                        state <= T_ATAN_LOOP;
+                        atan_diff <= $signed({2'b00,(ua_exp==0 ? 15'd1 : ua_exp)}) -
+                                     $signed({2'b00,(ub_exp==0 ? 15'd1 : ub_exp)});
+                        cx <= {7'd0,ua_sig,1'b0};
+                        cy <= {7'd0,ub_sig,1'b0};
+                        cz <= 0;
+                        idx <= 0;
+                        state <= T_ATAN_NORM;
                     end
                 end
 
@@ -451,10 +398,6 @@ always @(posedge clk) begin
                         // Very small x: 2^x - 1 ~~?x * ln(2)
                         mul_a <= in_a;
                         mul_b <= FP80_LN2;
-                        mul_sa <= ua_sign;
-                        mul_sb <= 1'b0;
-                        mul_ea <= {2'b00, ua_exp};
-                        mul_eb <= 17'sd16382;
                         state  <= T_MUL_0;
                     end else begin
                         f2x_neg <= ua_sign;
@@ -523,11 +466,7 @@ always @(posedge clk) begin
                         fyl2xp1_small <= 1'b1;
                         mul_a  <= in_a;
                         mul_b  <= FP80_L2E;
-                        mul_sa <= ua_sign;
-                        mul_sb <= 1'b0;
-                        mul_ea <= (ua_exp == 15'd0) ? 17'sd1 : {2'b00, ua_exp};
-                        mul_eb <= {2'b00, FP80_L2E[78:64]};
-                        state  <= T_MUL_NORM;
+                        state  <= T_MUL_0;
                     end else begin : blk_logp1_init
                         reg [67:0] xq;
                         reg [67:0] xp1;
@@ -586,59 +525,53 @@ always @(posedge clk) begin
         end
 
         T_TAN_CORDIC: begin
-            if (!sh_phase) begin
-                sh_tmp   <= shared_sh_out; // cx >>> idx
-                sh_phase <= 1'b1;
-            end else begin
-                sh_phase <= 1'b0;
-                cx <= cordic_x;
-                cy <= cordic_y;
-                cz <= cordic_z;
-                if (idx == 6'd63) begin : blk_tan_div_setup
-                    reg [67:0] abs_sin, abs_cos, sin_mag, cos_mag;
-                    reg        swap_sc, sin_sgn, cos_sgn;
-                    abs_sin = (cy < 0) ? (-cy[67:0]) : cy[67:0];
-                    abs_cos = (cx < 0) ? (-cx[67:0]) : cx[67:0];
-                    swap_sc = tan_invert ^ trig_quad[0];
-                    sin_mag = swap_sc ? abs_cos : abs_sin;
-                    cos_mag = swap_sc ? abs_sin : abs_cos;
-                    sin_sgn = res_sign ^ trig_quad[1];
-                    cos_sgn = trig_quad[1] ^ trig_quad[0];
-                    if (cur_op == TRANS_FPTAN) begin
-                        res_sign <= sin_sgn ^ cos_sgn;
-                        bkm_m    <= sin_mag; // num
-                        bkm_acc  <= cos_mag; // den
-                        state    <= T_DIV_SETUP;
-                    end else if (cur_op == TRANS_FSIN) begin
-                        bkm_m        <= sin_mag;
-                        res_sign     <= sin_sgn;
-                        q64_to_mul   <= 1'b0;
-                        q64_to_aux   <= 1'b0;
-                        q64_cos_next <= 1'b0;
-                        q64_set_pe   <= 1'b1;
-                        state        <= T_Q64_PACK;
-                    end else if (cur_op == TRANS_FCOS) begin
-                        bkm_m        <= cos_mag;
-                        res_sign     <= cos_sgn;
-                        q64_to_mul   <= 1'b0;
-                        q64_to_aux   <= 1'b0;
-                        q64_cos_next <= 1'b0;
-                        q64_set_pe   <= 1'b1;
-                        state        <= T_Q64_PACK;
-                    end else begin // TRANS_FSINCOS: pack sin -> out_res, then cos -> out_aux
-                        bkm_m        <= sin_mag;
-                        bkm_acc      <= cos_mag;
-                        res_sign     <= sin_sgn;
-                        cos_sign_r   <= cos_sgn;
-                        q64_to_mul   <= 1'b0;
-                        q64_to_aux   <= 1'b0;
-                        q64_cos_next <= 1'b1;
-                        q64_set_pe   <= 1'b1;
-                        state        <= T_Q64_PACK;
-                    end
-                end else begin
-                    idx <= idx + 6'd1;
+            cx <= cordic_x;
+            cy <= cordic_y;
+            cz <= cordic_z;
+            if (idx == 6'd63) begin : blk_tan_div_setup
+                reg [67:0] abs_sin, abs_cos, sin_mag, cos_mag;
+                reg        swap_sc, sin_sgn, cos_sgn;
+                abs_sin = (cy < 0) ? (-cy[67:0]) : cy[67:0];
+                abs_cos = (cx < 0) ? (-cx[67:0]) : cx[67:0];
+                swap_sc = tan_invert ^ trig_quad[0];
+                sin_mag = swap_sc ? abs_cos : abs_sin;
+                cos_mag = swap_sc ? abs_sin : abs_cos;
+                sin_sgn = res_sign ^ trig_quad[1];
+                cos_sgn = trig_quad[1] ^ trig_quad[0];
+                if (cur_op == TRANS_FPTAN) begin
+                    res_sign <= sin_sgn ^ cos_sgn;
+                    bkm_m    <= sin_mag; // num
+                    bkm_acc  <= cos_mag; // den
+                    state    <= T_DIV_SETUP;
+                end else if (cur_op == TRANS_FSIN) begin
+                    bkm_m        <= sin_mag;
+                    res_sign     <= sin_sgn;
+                    q64_to_mul   <= 1'b0;
+                    q64_to_aux   <= 1'b0;
+                    q64_cos_next <= 1'b0;
+                    q64_set_pe   <= 1'b1;
+                    state        <= T_Q64_PACK;
+                end else if (cur_op == TRANS_FCOS) begin
+                    bkm_m        <= cos_mag;
+                    res_sign     <= cos_sgn;
+                    q64_to_mul   <= 1'b0;
+                    q64_to_aux   <= 1'b0;
+                    q64_cos_next <= 1'b0;
+                    q64_set_pe   <= 1'b1;
+                    state        <= T_Q64_PACK;
+                end else begin // TRANS_FSINCOS: pack sin -> out_res, then cos -> out_aux
+                    bkm_m        <= sin_mag;
+                    bkm_acc      <= cos_mag;
+                    res_sign     <= sin_sgn;
+                    cos_sign_r   <= cos_sgn;
+                    q64_to_mul   <= 1'b0;
+                    q64_to_aux   <= 1'b0;
+                    q64_cos_next <= 1'b1;
+                    q64_set_pe   <= 1'b1;
+                    state        <= T_Q64_PACK;
                 end
+            end else begin
+                idx <= idx + 6'd1;
             end
         end
 
@@ -650,11 +583,7 @@ always @(posedge clk) begin
                 done    <= 1'b1;
                 state   <= T_IDLE;
             end else begin
-                div_rem  <= {2'b00, bkm_m};
-                div_den  <= {2'b00, bkm_acc};
                 div_exp  <= 17'sd16383;
-                div_quot <= 68'd0;
-                cnt      <= 7'd67;
                 state    <= T_DIV_NORM;
             end
         end
@@ -685,90 +614,56 @@ always @(posedge clk) begin
         end
 
         T_DIV_NORM: begin
-            // Serial normalization of numerator / denominator (shift by 8 or 1)
-            if (div_rem[67:0] != 68'd0 && !div_rem[67]) begin
-                if (div_rem[67:60] == 8'd0) begin
-                    div_rem <= {div_rem[61:0], 8'd0};
-                    div_exp <= div_exp - 17'sd8;
-                end else begin
-                    div_rem <= {div_rem[68:0], 1'b0};
-                    div_exp <= div_exp - 17'sd1;
-                end
-            end else if (!div_den[67]) begin
-                if (div_den[67:60] == 8'd0) begin
-                    div_den <= {div_den[61:0], 8'd0};
-                    div_exp <= div_exp + 17'sd8;
-                end else begin
-                    div_den <= {div_den[68:0], 1'b0};
-                    div_exp <= div_exp + 17'sd1;
-                end
-            end else begin
-                state <= T_DIV_LOOP;
-            end
+            if (|bkm_m && !bkm_m[67]) begin
+                bkm_m <= {bkm_m[66:0],1'b0};
+                div_exp <= div_exp - 17'sd1;
+            end else if (!bkm_acc[67]) begin
+                bkm_acc <= {bkm_acc[66:0],1'b0};
+                div_exp <= div_exp + 17'sd1;
+            end else state <= T_DIV_ISSUE;
+        end
+        T_DIV_ISSUE: state <= T_DIV_LOOP;
+        T_DIV_LOOP: if (ratio_done) begin
+            out_res <= ratio_result;
+            out_aux <= FP80_ONE;
+            flag_pe <= ratio_pe;
+            done <= 1;
+            state <= T_IDLE;
         end
 
-        T_DIV_LOOP: begin
-            if (cnt == 7'd0) begin : blk_div_fin
-                reg [63:0] sig64;
-                reg [64:0] rnd;
-                reg        g, r, s, inc;
-                reg signed [16:0] e_out;
-                if (div_quot[66]) begin
-                    sig64 = div_quot[66:3];
-                    g     = div_quot[2];
-                    r     = div_quot[1];
-                    s     = div_quot[0] | (div_rem != 70'd0);
-                    e_out = div_exp;
+        T_ATAN_NORM: begin
+            if (!cx[64] && |cx) begin
+                cx <= cx << 1;
+                atan_diff <= atan_diff - 17'sd1;
+            end else if (!cy[64] && |cy) begin
+                cy <= cy << 1;
+                atan_diff <= atan_diff + 17'sd1;
+            end else begin
+                if (atan_diff < 0 || (atan_diff == 0 && cx < cy)) begin
+                    atan_swap <= 1'b1;
+                    cx <= cy;
+                    cy <= cx;
+                    cnt <= atan_diff <= -17'sd65 ? 7'd65 : -atan_diff[6:0];
                 end else begin
-                    sig64 = div_quot[65:2];
-                    g     = div_quot[1];
-                    r     = div_quot[0];
-                    s     = (div_rem != 70'd0);
-                    e_out = div_exp - 17'sd1;
+                    atan_swap <= 1'b0;
+                    cnt <= atan_diff >= 17'sd65 ? 7'd65 : atan_diff[6:0];
                 end
-                inc = g & (r | s | sig64[0]);
-                rnd = {1'b0, sig64} + {64'd0, inc};
-                if (rnd[64]) begin
-                    e_out = e_out + 17'sd1;
-                    sig64 = {1'b1, rnd[63:1]};
-                end else begin
-                    sig64 = rnd[63:0];
-                end
-                out_res <= {res_sign, e_out[14:0], sig64};
-                out_aux <= FP80_ONE;
-                flag_pe <= g | r | s;
-                done    <= 1'b1;
-                state   <= T_IDLE;
-            end else begin : blk_tdiv_step
-                reg [69:0] rem_sub;
-                reg        qb;
-                if (div_rem >= div_den) begin
-                    rem_sub = div_rem - div_den;
-                    qb      = 1'b1;
-                end else begin
-                    rem_sub = div_rem;
-                    qb      = 1'b0;
-                end
-                div_quot <= {div_quot[66:0], qb};
-                div_rem  <= {rem_sub[68:0], 1'b0};
-                cnt      <= cnt - 7'd1;
+                state <= T_ATAN_ALIGN;
             end
+        end
+        T_ATAN_ALIGN: begin
+            cy <= shift_y;
+            state <= T_ATAN_LOOP;
         end
 
         T_ATAN_LOOP: begin
-            if (!sh_phase) begin
-                sh_tmp   <= shared_sh_out; // cx >>> idx
-                sh_phase <= 1'b1;
+            cx <= cordic_x;
+            cy <= cordic_y;
+            cz <= cordic_z;
+            if (idx == 6'd63) begin
+                state <= T_ATAN_FIN;
             end else begin
-                sh_phase <= 1'b0;
-                cx <= cordic_x;
-                cy <= cordic_y;
-                cz <= cordic_z;
-                if (idx == 6'd63) begin
-                    state <= T_ATAN_FIN;
-                end else begin
-                    idx <= idx + 6'd1;
-                end
+                idx <= idx + 6'd1;
             end
         end
 
@@ -914,11 +809,7 @@ always @(posedge clk) begin
             end else begin
                 mul_a  <= fp_p;
                 mul_b  <= in_b;
-                mul_sa <= res_sign;
-                mul_sb <= ub_sign;
-                mul_ea <= {2'b00, fp_p[78:64]};
-                mul_eb <= (ub_exp == 15'd0) ? 17'sd1 : {2'b00, ub_exp};
-                state  <= T_MUL_NORM;
+                state  <= T_MUL_0;
             end
         end
 
@@ -934,98 +825,24 @@ always @(posedge clk) begin
             end else begin
                 mul_a  <= {log_sign_r, log_exp_r[14:0], log_comb80[79:16]};
                 mul_b  <= in_b;
-                mul_sa <= log_sign_r;
-                mul_sb <= ub_sign;
-                mul_ea <= log_exp_r;
-                mul_eb <= (ub_exp == 15'd0) ? 17'sd1 : {2'b00, ub_exp};
-                state  <= T_MUL_NORM;
+                state  <= T_MUL_0;
             end
         end
 
-        T_MUL_NORM: begin
-            if (!mul_a[63] && mul_a[63:0] != 64'd0) begin
-                mul_a[63:0] <= {mul_a[62:0], 1'b0};
-                mul_ea      <= mul_ea - 17'sd1;
-            end else if (!mul_b[63] && mul_b[63:0] != 64'd0) begin
-                mul_b[63:0] <= {mul_b[62:0], 1'b0};
-                mul_eb      <= mul_eb - 17'sd1;
-            end else begin
-                state <= T_MUL_0;
-            end
-        end
-
-        T_MUL_0: begin
-            state <= T_MUL_1;
-        end
-        T_MUL_1: begin
-            state <= T_MUL_2;
-        end
-        T_MUL_2: begin
-            state <= T_MUL_3;
-        end
-        T_MUL_3: begin : blk_tmul_fin
-            reg [63:0]  sig64;
-            reg [64:0]  rnd;
-            reg         g, r, s, inc;
-            reg signed [16:0] exp_m;
-            if (mul_p128[127]) begin
-                exp_m = mul_ea + mul_eb - 17'sd16383 + 17'sd1;
-                sig64 = mul_p128[127:64];
-                g     = mul_p128[63];
-                r     = mul_p128[62];
-                s     = |mul_p128[61:0];
-            end else begin
-                exp_m = mul_ea + mul_eb - 17'sd16383;
-                sig64 = mul_p128[126:63];
-                g     = mul_p128[62];
-                r     = mul_p128[61];
-                s     = |mul_p128[60:0];
-            end
-            inc = g & (r | s | sig64[0]);
-            rnd = {1'b0, sig64} + {64'd0, inc};
-            if (rnd[64]) begin
-                exp_m = exp_m + 17'sd1;
-                sig64 = {1'b1, rnd[63:1]};
-            end else begin
-                sig64 = rnd[63:0];
-            end
-            if (fyl2xp1_small) begin : blk_small_p2
-                reg [79:0] p_fp;
-                reg [6:0]  lz_b;
+        T_MUL_0: state <= T_MUL_1;
+        T_MUL_1: if (ratio_done) begin
+            if (fyl2xp1_small && !mul_overflow && !mul_underflow) begin
                 fyl2xp1_small <= 1'b0;
-                if (exp_m >= 17'sd32767) begin
-                    flag_oe <= 1'b1;
-                    out_res <= {mul_sa ^ mul_sb, 15'h7FFF, 64'h8000000000000000};
-                    done    <= 1'b1;
-                    state   <= T_IDLE;
-                end else if (exp_m <= 17'sd0) begin
-                    flag_ue <= 1'b1;
-                    out_res <= {mul_sa ^ mul_sb, 79'd0};
-                    done    <= 1'b1;
-                    state   <= T_IDLE;
-                end else begin
-                    p_fp = {mul_sa ^ mul_sb, exp_m[14:0], sig64};
-                    mul_a  <= p_fp;
-                    mul_b  <= in_b;
-                    mul_sa <= p_fp[79];
-                    mul_sb <= ub_sign;
-                    mul_ea <= {2'b00, p_fp[78:64]};
-                    mul_eb <= (ub_exp == 15'd0) ? 17'sd1 : {2'b00, ub_exp};
-                    state  <= T_MUL_NORM;
-                end
+                mul_a <= ratio_result;
+                mul_b <= in_b;
+                state <= T_MUL_0;
             end else begin
-                if (exp_m >= 17'sd32767) begin
-                    flag_oe <= 1'b1;
-                    out_res <= {mul_sa ^ mul_sb, 15'h7FFF, 64'h8000000000000000};
-                end else if (exp_m <= 17'sd0) begin
-                    flag_ue <= 1'b1;
-                    out_res <= {mul_sa ^ mul_sb, 79'd0};
-                end else begin
-                    out_res <= {mul_sa ^ mul_sb, exp_m[14:0], sig64};
-                end
-                flag_pe <= g | r | s;
-                done    <= 1'b1;
-                state   <= T_IDLE;
+                flag_oe <= mul_overflow;
+                flag_ue <= mul_underflow;
+                flag_pe <= ratio_pe;
+                out_res <= ratio_result;
+                done <= 1'b1;
+                state <= T_IDLE;
             end
         end
 

@@ -1,0 +1,6 @@
+work/
+.Xil/
+*.jou
+*.log
+*.pb
+__pycache__/

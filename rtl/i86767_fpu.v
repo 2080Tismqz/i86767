@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 // i86767_fpu.v - Intel 8087 Math Coprocessor Top-Level RTL
 // 8x80-bit Register Stack, Full D8..DF Decoder, 16-bit Bus Master
 `timescale 1ns/1ps
@@ -50,7 +49,14 @@ function automatic [1:0] calc_tag(input [79:0] v);
 endfunction
 
 // Architectural Registers
-reg [79:0] st_reg [0:7];
+// One physical write per cycle. The valid bits preserve the reset
+// value without resetting RAM contents or exposing old data.
+(* ram_style = "distributed" *) reg [79:0] st_reg [0:7];
+reg [7:0] st_valid;
+reg st_we;
+reg [2:0] st_addr, second_addr;
+reg [79:0] st_data, second_data;
+reg second_write;
 reg [2:0]  top;
 reg [15:0] cw;    // Control Word (reset 037Fh)
 reg [15:0] sw;    // Status Word (reset 0000h)
@@ -59,10 +65,11 @@ reg [19:0] fip;   // Instruction pointer (debug/env)
 reg [19:0] fdp;   // Data pointer
 reg [10:0] fop;   // Last opcode
 
+wire [79:0] stack_top = st_valid[top] ? st_reg[top] : 80'b0;
 assign dbg_cw  = cw;
 assign dbg_sw  = {fpu_busy, sw[14], top, sw[10:0]};
 assign dbg_tw  = tw;
-assign dbg_st0 = st_reg[top];
+assign dbg_st0 = stack_top;
 assign fpu_int = |(sw[5:0] & ~cw[5:0]); // ES/IR bit when unmasked exception
 
 // Submodules
@@ -96,7 +103,9 @@ wire       arith_c0, arith_c1, arith_c2, arith_c3;
 wire       arith_ie, arith_ze, arith_oe, arith_ue, arith_pe;
 
 wire [63:0] arith_mul_a64, arith_mul_b64;
-wire [63:0] trans_mul_a64, trans_mul_b64;
+wire [79:0] trans_mul_a, trans_mul_b;
+wire product_req;
+wire trans_active;
 wire [63:0] shared_mul_a64;
 wire [63:0] shared_mul_b64;
 reg  [63:0] smul_a_r, smul_b_r;
@@ -110,15 +119,20 @@ always @(posedge clk) begin
 end
 wire [127:0] shared_mul_p128 = smul_p2;
 
+wire ratio_req, ratio_sign;
+wire [67:0] ratio_num, ratio_den;
+wire [16:0] ratio_exp;
 i86767_arith u_arith (
+    .ratio_req(ratio_req), .ratio_sign(ratio_sign),
+    .ratio_num(ratio_num), .ratio_den(ratio_den), .ratio_exp(ratio_exp),
     .clk     (clk),
     .rst_n   (rst_n),
-    .start   (arith_start),
-    .op      (arith_op),
-    .rc      (cw[11:10]),
-    .pc      (cw[9:8]),
-    .in_a    (arith_a),
-    .in_b    (arith_b),
+    .start   (arith_start || product_req),
+    .op      (trans_active ? 4'd2 : arith_op),
+    .rc      (trans_active ? 2'b00 : cw[11:10]),
+    .pc      (trans_active ? 2'b11 : cw[9:8]),
+    .in_a    (trans_active ? trans_mul_a : arith_a),
+    .in_b    (trans_active ? trans_mul_b : arith_b),
     .out_res (arith_res),
     .out_aux (arith_aux),
     .done    (arith_done),
@@ -144,6 +158,9 @@ wire       trans_done;
 wire       trans_ie, trans_ze, trans_oe, trans_ue, trans_pe, trans_c2;
 
 i86767_trans u_trans (
+    .ratio_req(ratio_req), .ratio_sign(ratio_sign),
+    .ratio_num(ratio_num), .ratio_den(ratio_den), .ratio_exp(ratio_exp),
+    .ratio_done(arith_done), .ratio_result(arith_res), .ratio_pe(arith_pe),
     .clk     (clk),
     .rst_n   (rst_n),
     .start   (trans_start),
@@ -160,9 +177,8 @@ i86767_trans u_trans (
     .flag_ue (trans_ue),
     .flag_pe (trans_pe),
     .flag_c2 (trans_c2),
-    .mul_a64 (trans_mul_a64),
-    .mul_b64 (trans_mul_b64),
-    .mul_p128(shared_mul_p128)
+    .mul_overflow(arith_oe), .mul_underflow(arith_ue),
+    .product_req(product_req), .mul_a(trans_mul_a), .mul_b(trans_mul_b)
 );
 
 // FSM States
@@ -184,10 +200,11 @@ reg [3:0]  mem_ret_state;
 reg        busy;
 reg        mem_active;
 
-assign fpu_busy       = busy;
+assign fpu_busy       = busy || second_write;
 assign fpu_mem_active = mem_active;
-assign shared_mul_a64 = (state == F_TRANS) ? trans_mul_a64 : arith_mul_a64;
-assign shared_mul_b64 = (state == F_TRANS) ? trans_mul_b64 : arith_mul_b64;
+assign trans_active = state == F_TRANS;
+assign shared_mul_a64 = arith_mul_a64;
+assign shared_mul_b64 = arith_mul_b64;
 
 // Decoded instruction context
 reg [2:0]  cur_esc;
@@ -238,18 +255,32 @@ reg [7:0]  mbuf [0:15];
 reg [6:0]  m_idx;
 reg [6:0]  m_len;
 reg [ADDR_W-1:0] m_ptr;
-reg [2:0]  save_reg_idx; // 0..7 for FSAVE/FRSTOR
-// Truncate before array indexing so ST(1) wraps from slot 7 to slot 0.
 wire [2:0] next_slot = top + 3'd1;
+reg [2:0]  save_reg_idx; // 0..7 for FSAVE/FRSTOR
 wire [2:0] save_slot = top + save_reg_idx;
 wire [2:0] next_save_slot = save_slot + 3'd1;
+wire [2:0] stack_read_i = (state == F_IDLE) ? top + cmd_modrm[2:0] :
+                          (state == F_SAVE_NEXT) ? next_save_slot : save_slot;
+wire [79:0] stack_i = st_valid[stack_read_i] ? st_reg[stack_read_i] : 80'b0;
+wire [79:0] stack_next = st_valid[next_slot] ? st_reg[next_slot] : 80'b0;
 reg [79:0] op_val;       // Loaded/converted FP80 operand
 
 // Helper task to set stack register & tag
 task automatic set_st(input [2:0] idx, input [79:0] val);
     begin
-        st_reg[idx] <= val;
+        st_we = 1'b1;
+        st_addr = idx;
+        st_data = val;
         tw[idx*2 +: 2] <= calc_tag(val);
+    end
+endtask
+
+// FXCH, FXTRACT and paired trig results have two destinations.
+task automatic set_second(input [2:0] idx, input [79:0] val);
+    begin
+        second_addr <= idx;
+        second_data <= val;
+        second_write <= 1'b1;
     end
 endtask
 
@@ -322,8 +353,12 @@ wire [79:0] mbuf80 = {mbuf[9], mbuf[8], mbuf[7], mbuf[6], mbuf[5],
 integer i;
 
 always @(posedge clk) begin
+    st_we = 0;
+    st_data = 0;
+    st_addr = 0;
     if (!rst_n) begin
-        for (i = 0; i < 8; i = i + 1) st_reg[i] <= 80'd0;
+        second_write <= 1'b0;
+        st_valid <= 8'b0;
         for (i = 0; i < 16; i = i + 1) mbuf[i] <= 8'd0;
         top        <= 3'd0;
         cw         <= 16'h037F;
@@ -381,7 +416,10 @@ always @(posedge clk) begin
             mem_active <= 1'b0;
             mem_req    <= 1'b0;
 
-            if (cmd_valid) begin
+            if (second_write) begin
+                set_st(second_addr,second_data);
+                second_write <= 1'b0;
+            end else if (cmd_valid) begin
                 cur_esc     <= cmd_opcode;
                 cur_modrm   <= cmd_modrm;
                 cur_ea      <= cmd_ea;
@@ -433,7 +471,7 @@ always @(posedge clk) begin
                                 m_len      <= 7'd4;
                                 mem_active <= 1'b1;
                                 conv_op    <= 4'd6;
-                                conv_in    <= st_reg[top];
+                                conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
@@ -488,7 +526,7 @@ always @(posedge clk) begin
                                 m_len      <= 7'd4;
                                 mem_active <= 1'b1;
                                 conv_op    <= 4'd9; // FP80 -> INT32
-                                conv_in    <= st_reg[top];
+                                conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
@@ -497,7 +535,7 @@ always @(posedge clk) begin
                                 start_mem_read(cmd_ea, 7'd10);
                             end
                             3'd7: begin // FSTP m80fp
-                                pack_fp80_mbuf(st_reg[top]);
+                                pack_fp80_mbuf(stack_top);
                                 pop_stack(2'd1);
                                 start_mem_write(cmd_ea, 7'd10);
                             end
@@ -534,7 +572,7 @@ always @(posedge clk) begin
                                 m_len      <= 7'd8;
                                 mem_active <= 1'b1;
                                 conv_op    <= 4'd7; // FP80 -> FP64
-                                conv_in    <= st_reg[top];
+                                conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
@@ -587,7 +625,7 @@ always @(posedge clk) begin
                                 m_len      <= 7'd2;
                                 mem_active <= 1'b1;
                                 conv_op    <= 4'd8; // FP80 -> INT16
-                                conv_in    <= st_reg[top];
+                                conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
@@ -608,7 +646,7 @@ always @(posedge clk) begin
                                 m_len      <= 7'd10;
                                 mem_active <= 1'b1;
                                 conv_op    <= 4'd11; // FP80 -> BCD80
-                                conv_in    <= st_reg[top];
+                                conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
@@ -619,7 +657,7 @@ always @(posedge clk) begin
                                 m_len      <= 7'd8;
                                 mem_active <= 1'b1;
                                 conv_op    <= 4'd10; // FP80 -> INT64
-                                conv_in    <= st_reg[top];
+                                conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
@@ -636,17 +674,17 @@ always @(posedge clk) begin
                         sti = top + cmd_modrm[2:0];
                         case (cmd_opcode)
                         3'd0: begin // D8: op ST(0), ST(i)
-                            arith_a <= st_reg[top];
-                            arith_b <= st_reg[sti];
+                            arith_a <= stack_top;
+                            arith_b <= stack_i;
                             case (cmd_modrm[5:3])
                                 3'd0: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd0; arith_start <= 1'b1; state <= F_EXEC; end
                                 3'd1: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd2; arith_start <= 1'b1; state <= F_EXEC; end
                                 3'd2: begin cur_act <= ACT_CMP; cur_pop_cnt <= 2'd0; arith_op <= 4'd5; arith_start <= 1'b1; state <= F_EXEC; end
                                 3'd3: begin cur_act <= ACT_CMP; cur_pop_cnt <= 2'd1; arith_op <= 4'd5; arith_start <= 1'b1; state <= F_EXEC; end
                                 3'd4: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd1; arith_start <= 1'b1; state <= F_EXEC; end
-                                3'd5: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd1; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end
+                                3'd5: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd1; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end
                                 3'd6: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd3; arith_start <= 1'b1; state <= F_EXEC; end
-                                3'd7: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd3; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end
+                                3'd7: begin cur_act <= ACT_ARITH_ST0; arith_op <= 4'd3; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end
                             endcase
                         end
 
@@ -654,13 +692,13 @@ always @(posedge clk) begin
                             case (cmd_modrm[5:3])
                             3'd0: begin // FLD ST(i)
                                 top <= top - 3'd1;
-                                set_st(top - 3'd1, st_reg[sti]);
+                                set_st(top - 3'd1, stack_i);
                                 sw[14] <= 1'b0;
                                 busy <= 1'b0;
                             end
                             3'd1: begin // FXCH ST(i)
-                                set_st(top, st_reg[sti]);
-                                set_st(sti, st_reg[top]);
+                                set_st(top, stack_i);
+                                set_second(sti, stack_top);
                                 sw[14] <= 1'b0;
                                 busy <= 1'b0;
                             end
@@ -670,32 +708,32 @@ always @(posedge clk) begin
                             3'd4: begin // E0..E7
                                 case (cmd_modrm[2:0])
                                 3'd0: begin // FCHS
-                                    set_st(top, {~st_reg[top][79], st_reg[top][78:0]});
+                                    set_st(top, {~stack_top[79], stack_top[78:0]});
                                     sw[14] <= 1'b0; busy <= 1'b0;
                                 end
                                 3'd1: begin // FABS
-                                    set_st(top, {1'b0, st_reg[top][78:0]});
+                                    set_st(top, {1'b0, stack_top[78:0]});
                                     sw[14] <= 1'b0; busy <= 1'b0;
                                 end
                                 3'd4: begin // FTST
                                     cur_act <= ACT_CMP;
                                     arith_op <= 4'd5;
-                                    arith_a <= st_reg[top];
+                                    arith_a <= stack_top;
                                     arith_b <= FP80_ZERO;
                                     arith_start <= 1'b1;
                                     state <= F_EXEC;
                                 end
                                 3'd5: begin // FXAM
-                                    sw[9] <= st_reg[top][79]; // C1 = sign
+                                    sw[9] <= stack_top[79]; // C1 = sign
                                     if (tw[top*2 +: 2] == 2'b11) begin
                                         {sw[14], sw[10], sw[8]} <= 3'b101; // Empty
-                                    end else if (st_reg[top][78:64] == 15'h7FFF) begin
-                                        if (st_reg[top][62:0] == 63'd0)
+                                    end else if (stack_top[78:64] == 15'h7FFF) begin
+                                        if (stack_top[62:0] == 63'd0)
                                             {sw[14], sw[10], sw[8]} <= 3'b011; // Infinity
                                         else
                                             {sw[14], sw[10], sw[8]} <= 3'b001; // NaN
-                                    end else if (st_reg[top][78:64] == 15'd0) begin
-                                        if (st_reg[top][63:0] == 64'd0)
+                                    end else if (stack_top[78:64] == 15'd0) begin
+                                        if (stack_top[63:0] == 64'd0)
                                             {sw[14], sw[10], sw[8]} <= 3'b100; // Zero
                                         else
                                             {sw[14], sw[10], sw[8]} <= 3'b110; // Denormal
@@ -725,27 +763,27 @@ always @(posedge clk) begin
                                 case (cmd_modrm[3:0])
                                 4'h0: begin // F2XM1
                                     cur_act <= ACT_F2XM1;
-                                    trans_op <= 3'd2; trans_a <= st_reg[top]; trans_b <= FP80_ZERO;
+                                    trans_op <= 3'd2; trans_a <= stack_top; trans_b <= FP80_ZERO;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 4'h1: begin // FYL2X
                                     cur_act <= ACT_FYL2X;
-                                    trans_op <= 3'd3; trans_a <= st_reg[top]; trans_b <= st_reg[next_slot];
+                                    trans_op <= 3'd3; trans_a <= stack_top; trans_b <= stack_next;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 4'h2: begin // FPTAN
                                     cur_act <= ACT_FPTAN;
-                                    trans_op <= 3'd0; trans_a <= st_reg[top]; trans_b <= FP80_ZERO;
+                                    trans_op <= 3'd0; trans_a <= stack_top; trans_b <= FP80_ZERO;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 4'h3: begin // FPATAN
                                     cur_act <= ACT_FPATAN;
-                                    trans_op <= 3'd1; trans_a <= st_reg[top]; trans_b <= st_reg[next_slot];
+                                    trans_op <= 3'd1; trans_a <= stack_top; trans_b <= stack_next;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 4'h4: begin // FXTRACT
                                     cur_act <= ACT_XTRACT;
-                                    arith_op <= 4'd8; arith_a <= st_reg[top]; arith_b <= FP80_ZERO;
+                                    arith_op <= 4'd8; arith_a <= stack_top; arith_b <= FP80_ZERO;
                                     arith_start <= 1'b1; state <= F_EXEC;
                                 end
                                 4'h6: begin // FDECSTP
@@ -756,47 +794,47 @@ always @(posedge clk) begin
                                 end
                                 4'h5: begin // FPREM1 (IEEE round-to-nearest-even remainder)
                                     cur_act <= ACT_PREM;
-                                    arith_op <= 4'd10; arith_a <= st_reg[top]; arith_b <= st_reg[next_slot];
+                                    arith_op <= 4'd10; arith_a <= stack_top; arith_b <= stack_next;
                                     arith_start <= 1'b1; state <= F_EXEC;
                                 end
                                 4'h8: begin // FPREM (truncate toward zero remainder)
                                     cur_act <= ACT_PREM;
-                                    arith_op <= 4'd9; arith_a <= st_reg[top]; arith_b <= st_reg[next_slot];
+                                    arith_op <= 4'd9; arith_a <= stack_top; arith_b <= stack_next;
                                     arith_start <= 1'b1; state <= F_EXEC;
                                 end
                                 4'h9: begin // FYL2XP1
                                     cur_act <= ACT_FYL2XP1;
-                                    trans_op <= 3'd4; trans_a <= st_reg[top]; trans_b <= st_reg[next_slot];
+                                    trans_op <= 3'd4; trans_a <= stack_top; trans_b <= stack_next;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 4'hA: begin // FSQRT
                                     cur_act <= ACT_SQRT;
-                                    arith_op <= 4'd4; arith_a <= st_reg[top]; arith_b <= FP80_ZERO;
+                                    arith_op <= 4'd4; arith_a <= stack_top; arith_b <= FP80_ZERO;
                                     arith_start <= 1'b1; state <= F_EXEC;
                                 end
                                 4'hB: begin // FSINCOS (D9 FB): ST(0)=sin, then push cos
                                     cur_act <= ACT_FSINCOS;
-                                    trans_op <= 3'd7; trans_a <= st_reg[top]; trans_b <= FP80_ZERO;
+                                    trans_op <= 3'd7; trans_a <= stack_top; trans_b <= FP80_ZERO;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 4'hC: begin // FRNDINT
                                     cur_act <= ACT_RNDINT;
-                                    arith_op <= 4'd6; arith_a <= st_reg[top]; arith_b <= FP80_ZERO;
+                                    arith_op <= 4'd6; arith_a <= stack_top; arith_b <= FP80_ZERO;
                                     arith_start <= 1'b1; state <= F_EXEC;
                                 end
                                 4'hD: begin // FSCALE
                                     cur_act <= ACT_SCALE;
-                                    arith_op <= 4'd7; arith_a <= st_reg[top]; arith_b <= st_reg[next_slot];
+                                    arith_op <= 4'd7; arith_a <= stack_top; arith_b <= stack_next;
                                     arith_start <= 1'b1; state <= F_EXEC;
                                 end
                                 4'hE: begin // FSIN (D9 FE)
                                     cur_act <= ACT_FSIN;
-                                    trans_op <= 3'd5; trans_a <= st_reg[top]; trans_b <= FP80_ZERO;
+                                    trans_op <= 3'd5; trans_a <= stack_top; trans_b <= FP80_ZERO;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 4'hF: begin // FCOS (D9 FF)
                                     cur_act <= ACT_FCOS;
-                                    trans_op <= 3'd6; trans_a <= st_reg[top]; trans_b <= FP80_ZERO;
+                                    trans_op <= 3'd6; trans_a <= stack_top; trans_b <= FP80_ZERO;
                                     trans_start <= 1'b1; state <= F_TRANS;
                                 end
                                 default: busy <= 1'b0;
@@ -809,7 +847,7 @@ always @(posedge clk) begin
                         3'd2: begin // DA: FUCOMPP (E9)
                             if (cmd_modrm == 8'hE9) begin
                                 cur_act <= ACT_CMP; cur_pop_cnt <= 2'd2;
-                                arith_op <= 4'd11; arith_a <= st_reg[top]; arith_b <= st_reg[next_slot];
+                                arith_op <= 4'd11; arith_a <= stack_top; arith_b <= stack_next;
                                 arith_start <= 1'b1; state <= F_EXEC;
                             end else begin
                                 busy <= 1'b0;
@@ -836,12 +874,12 @@ always @(posedge clk) begin
                             cur_dest_i <= sti;
                             cur_pop_cnt <= 2'd0;
                             case (cmd_modrm[5:3])
-                                3'd0: begin arith_op <= 4'd0; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FADD
-                                3'd1: begin arith_op <= 4'd2; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FMUL
-                                3'd4: begin arith_op <= 4'd1; arith_a <= st_reg[top]; arith_b <= st_reg[sti]; arith_start <= 1'b1; state <= F_EXEC; end // FSUBR: ST(0)-ST(i)
-                                3'd5: begin arith_op <= 4'd1; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FSUB:  ST(i)-ST(0)
-                                3'd6: begin arith_op <= 4'd3; arith_a <= st_reg[top]; arith_b <= st_reg[sti]; arith_start <= 1'b1; state <= F_EXEC; end // FDIVR: ST(0)/ST(i)
-                                3'd7: begin arith_op <= 4'd3; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FDIV:  ST(i)/ST(0)
+                                3'd0: begin arith_op <= 4'd0; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FADD
+                                3'd1: begin arith_op <= 4'd2; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FMUL
+                                3'd4: begin arith_op <= 4'd1; arith_a <= stack_top; arith_b <= stack_i; arith_start <= 1'b1; state <= F_EXEC; end // FSUBR: ST(0)-ST(i)
+                                3'd5: begin arith_op <= 4'd1; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FSUB:  ST(i)-ST(0)
+                                3'd6: begin arith_op <= 4'd3; arith_a <= stack_top; arith_b <= stack_i; arith_start <= 1'b1; state <= F_EXEC; end // FDIVR: ST(0)/ST(i)
+                                3'd7: begin arith_op <= 4'd3; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FDIV:  ST(i)/ST(0)
                                 default: busy <= 1'b0;
                             endcase
                         end
@@ -849,16 +887,16 @@ always @(posedge clk) begin
                         3'd5: begin // DD: FFREE, FST, FSTP, FUCOM, FUCOMP
                             case (cmd_modrm[5:3])
                                 3'd0: begin tw[sti*2 +: 2] <= 2'b11; busy <= 1'b0; end // FFREE
-                                3'd2: begin set_st(sti, st_reg[top]); sw[14] <= 1'b0; busy <= 1'b0; end // FST ST(i)
+                                3'd2: begin set_st(sti, stack_top); sw[14] <= 1'b0; busy <= 1'b0; end // FST ST(i)
                                 3'd3: begin // FSTP ST(i)
-                                    set_st(sti, st_reg[top]);
+                                    set_st(sti, stack_top);
                                     tw[top*2 +: 2] <= 2'b11;
                                     top <= top + 3'd1;
                                     sw[14] <= 1'b0;
                                     busy <= 1'b0;
                                 end
-                                3'd4: begin cur_act <= ACT_CMP; cur_pop_cnt <= 2'd0; arith_op <= 4'd11; arith_a <= st_reg[top]; arith_b <= st_reg[sti]; arith_start <= 1'b1; state <= F_EXEC; end
-                                3'd5: begin cur_act <= ACT_CMP; cur_pop_cnt <= 2'd1; arith_op <= 4'd11; arith_a <= st_reg[top]; arith_b <= st_reg[sti]; arith_start <= 1'b1; state <= F_EXEC; end
+                                3'd4: begin cur_act <= ACT_CMP; cur_pop_cnt <= 2'd0; arith_op <= 4'd11; arith_a <= stack_top; arith_b <= stack_i; arith_start <= 1'b1; state <= F_EXEC; end
+                                3'd5: begin cur_act <= ACT_CMP; cur_pop_cnt <= 2'd1; arith_op <= 4'd11; arith_a <= stack_top; arith_b <= stack_i; arith_start <= 1'b1; state <= F_EXEC; end
                                 default: busy <= 1'b0;
                             endcase
                         end
@@ -866,19 +904,19 @@ always @(posedge clk) begin
                         3'd6: begin // DE: FADDP/FMULP/FCOMPP/FSUBRP/FSUBP/FDIVRP/FDIVP
                             if (cmd_modrm == 8'hD9) begin
                                 cur_act <= ACT_CMP; cur_pop_cnt <= 2'd2;
-                                arith_op <= 4'd5; arith_a <= st_reg[top]; arith_b <= st_reg[next_slot];
+                                arith_op <= 4'd5; arith_a <= stack_top; arith_b <= stack_next;
                                 arith_start <= 1'b1; state <= F_EXEC;
                             end else begin
                                 cur_act <= ACT_ARITH_STI;
                                 cur_dest_i <= sti;
                                 cur_pop_cnt <= 2'd1;
                                 case (cmd_modrm[5:3])
-                                    3'd0: begin arith_op <= 4'd0; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FADDP
-                                    3'd1: begin arith_op <= 4'd2; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FMULP
-                                    3'd4: begin arith_op <= 4'd1; arith_a <= st_reg[top]; arith_b <= st_reg[sti]; arith_start <= 1'b1; state <= F_EXEC; end // FSUBRP
-                                    3'd5: begin arith_op <= 4'd1; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FSUBP
-                                    3'd6: begin arith_op <= 4'd3; arith_a <= st_reg[top]; arith_b <= st_reg[sti]; arith_start <= 1'b1; state <= F_EXEC; end // FDIVRP
-                                    3'd7: begin arith_op <= 4'd3; arith_a <= st_reg[sti]; arith_b <= st_reg[top]; arith_start <= 1'b1; state <= F_EXEC; end // FDIVP
+                                    3'd0: begin arith_op <= 4'd0; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FADDP
+                                    3'd1: begin arith_op <= 4'd2; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FMULP
+                                    3'd4: begin arith_op <= 4'd1; arith_a <= stack_top; arith_b <= stack_i; arith_start <= 1'b1; state <= F_EXEC; end // FSUBRP
+                                    3'd5: begin arith_op <= 4'd1; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FSUBP
+                                    3'd6: begin arith_op <= 4'd3; arith_a <= stack_top; arith_b <= stack_i; arith_start <= 1'b1; state <= F_EXEC; end // FDIVRP
+                                    3'd7: begin arith_op <= 4'd3; arith_a <= stack_i; arith_b <= stack_top; arith_start <= 1'b1; state <= F_EXEC; end // FDIVP
                                     default: busy <= 1'b0;
                                 endcase
                             end
@@ -1004,9 +1042,9 @@ always @(posedge clk) begin
                     arith_op <= cur_arith_op;
                     if (cur_rev) begin
                         arith_a <= conv_out;
-                        arith_b <= st_reg[top];
+                        arith_b <= stack_top;
                     end else begin
-                        arith_a <= st_reg[top];
+                        arith_a <= stack_top;
                         arith_b <= conv_out;
                     end
                     arith_start <= 1'b1;
@@ -1014,7 +1052,7 @@ always @(posedge clk) begin
                 end
                 ACT_CMP: begin
                     arith_op    <= 4'd5;
-                    arith_a     <= st_reg[top];
+                    arith_a     <= stack_top;
                     arith_b     <= conv_out;
                     arith_start <= 1'b1;
                     state       <= F_EXEC;
@@ -1052,7 +1090,7 @@ always @(posedge clk) begin
                 ACT_XTRACT: begin
                     set_st(top, arith_aux);
                     top <= top - 3'd1;
-                    set_st(top - 3'd1, arith_res);
+                    set_second(top - 3'd1, arith_res);
                     sw[14] <= 1'b0;
                 end
                 ACT_PREM: begin
@@ -1103,7 +1141,7 @@ always @(posedge clk) begin
                     end else begin
                         set_st(top, trans_res);
                         top <= top - 3'd1;
-                        set_st(top - 3'd1, trans_aux); // 1.0 (FPTAN) or cos(x) (FSINCOS)
+                        set_second(top - 3'd1, trans_aux); // 1.0 (FPTAN) or cos(x) (FSINCOS)
                         sw[10] <= 1'b0; // C2 = 0 (valid)
                         sw[14] <= 1'b0;
                     end
@@ -1159,7 +1197,7 @@ always @(posedge clk) begin
                 if (cur_fsave_init) begin
                     // Streaming 8x10B stack registers for FSAVE
                     cur_fsave_init <= 1'b0;
-                    pack_fp80_mbuf(st_reg[save_slot]);
+                    pack_fp80_mbuf(stack_i);
                     m_idx <= 7'd0;
                     m_len <= 7'd10;
                     state <= F_SAVE_NEXT;
@@ -1211,7 +1249,7 @@ always @(posedge clk) begin
                 state      <= F_IDLE;
             end else if (m_idx >= 7'd10) begin
                 save_reg_idx <= save_reg_idx + 3'd1;
-                pack_fp80_mbuf(st_reg[next_save_slot]);
+                pack_fp80_mbuf(stack_i);
                 m_idx <= 7'd0;
             end else begin
                 mem_req       <= 1'b1;
@@ -1231,6 +1269,10 @@ always @(posedge clk) begin
 
         default: state <= F_IDLE;
         endcase
+    end
+    if (st_we) begin
+        st_reg[st_addr] <= st_data;
+        st_valid[st_addr] <= 1'b1;
     end
 end
 
