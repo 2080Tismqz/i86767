@@ -72,4 +72,4 @@ Windows 下可用 Vivado XSim：
 - 精确异常重启与部分大自变量超越函数的末位舍入仍有限制。
 - SPI 包装目前仅在仿真中验证。
 
-[AGPL-3.0-only](LICENSE)
+[Apache-2.0](LICENSE)

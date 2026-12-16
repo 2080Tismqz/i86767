@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 """Synchronous reference host. Supply a mode-0 xfer(bytes)->bytes callback."""
 class X87:
     def __init__(self, xfer, read, write, bits=32):

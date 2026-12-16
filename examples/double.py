@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 """Run with python examples/double.py on a Linux SPI host."""
 from host import X87
 

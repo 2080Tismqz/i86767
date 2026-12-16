@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 """Run the i86767 regression with Icarus Verilog."""
 from pathlib import Path
 from shutil import which

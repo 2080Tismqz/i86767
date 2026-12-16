@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 `timescale 1ns/1ps
 module tb_spi;
 reg clk=0, rst_n=0, cs_n=1, sclk=0, mosi=0;

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 # Mizar Z7 7020 JP1, factory 3.3 V VCCIO34. Standalone i86767_spi only.
 # Requires a supplied clk on H16. Check timing before loading hardware.
 set_property PACKAGE_PIN H16 [get_ports clk]

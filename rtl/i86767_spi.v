@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 `timescale 1ns/1ps
 // Mode 0, MSB first. All state lives in clk. The host services memory.
 // CS delimits exactly 64 bits. Snapshot at select, commit on deselect.

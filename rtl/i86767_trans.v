@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // i86767_trans.v - 80-bit Hardware Transcendental Engine for i8087
 // Implements FPTAN, FPATAN, F2XM1, FYL2X, FYL2XP1 using 64-step CORDIC & BKM
 `timescale 1ns/1ps

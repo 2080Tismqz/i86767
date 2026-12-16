@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // i86767_fpu.v - Intel 8087 Math Coprocessor Top-Level RTL
 // 8x80-bit Register Stack, Full D8..DF Decoder, 16-bit Bus Master
 `timescale 1ns/1ps

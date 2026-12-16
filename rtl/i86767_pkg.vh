@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Auto-generated exact 80-bit IEEE-754 & CORDIC/BKM constants
 localparam [79:0] FP80_ZERO      = 80'h00000000000000000000;
 localparam [79:0] FP80_ONE       = 80'h3FFF8000000000000000;

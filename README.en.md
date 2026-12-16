@@ -72,4 +72,4 @@ Add all `.v` files in `rtl/` to your project and add `rtl/` to the include searc
 - Precise exception restart and ULP rounding for very large transcendental arguments are incomplete.
 - The SPI wrapper has been tested in simulation only.
 
-[AGPL-3.0-only](LICENSE)
+[Apache-2.0](LICENSE)

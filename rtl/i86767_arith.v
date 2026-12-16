@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // i86767_arith.v - IEEE-754 80-bit Extended Precision Arithmetic Engine
 // Operations: ADD, SUB, MUL, DIV, SQRT, CMP, RNDINT, SCALE, XTRACT, FPREM
 `timescale 1ns/1ps
