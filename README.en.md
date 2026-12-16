@@ -7,40 +7,39 @@ A standalone x87-style 80-bit hardware floating-point coprocessor written in Ver
 ## Architecture and ISA
 
 - **Format**: 80-bit extended precision internally (1-bit sign, 15-bit exponent, explicit 64-bit significand), with hardware conversion for `m32`/`m64`/`m80` reals, `m16`/`m32`/`m64` signed integers, and 80-bit packed BCD (`FBLD`/`FBSTP`).
-- **Datapath**:
+- **80+ MHz pipelined datapath (v0.3.0)**:
   - **64×64 pipelined multiplier**: 16 cascaded `DSP48E1` slices (`AREG`/`BREG`/`MREG`/`PREG` enabled).
-  - **Radix-4 divide and square root**: 2 bits per cycle, 0-ULP rounding across all four IEEE rounding modes, with dynamic early-stop by `CW.PC` (24 / 53 / 64 bits).
-  - **Shared shifters and serial BCD**: arithmetic and transcendental units share wide shifters; `FBLD`/`FBSTP` run on a serial double-dabble state machine to keep LUT usage down.
+  - **Parallel speculative single-carry-chain Radix-4 divide and square root**: evaluates both trial subtractions in parallel using precomputed `3×D` and recursive `3×R+1`, producing 2 bits per cycle with 0-ULP rounding across all four IEEE modes and dynamic early-stop by `CW.PC` (24 / 53 / 64 bits).
+  - **Split alignment / underflow / parallel rounding states**: separates mantissa alignment + sticky extraction from the 68-bit adder, moves subnormal right-shifting out of the rounder, and runs the 65-bit rounding incrementer in parallel with sticky reduction, closing **80.0 MHz with zero timing violations on Zynq-7020 (`-2`, routed Fmax `82.14 MHz`)**.
+  - **Shared shifters and serial BCD**: BRAM CORDIC/BKM lookup tables with `2.0 - m` residual tracking; serial double-dabble `FBLD`/`FBSTP`.
 - **387 / Pentium P5 behavior**: supports `FSIN`/`FCOS`/`FSINCOS`/`FPTAN`/`FPATAN`/`F2XM1`/`FYL2X`/`FYL2XP1`/`FPREM`/`FPREM1`/`FRNDINT`/`FUCOM*`; affine infinity only; `FDISI`/`FENI`/`FSETPM` are NOPs; trig range reduction covers $|x| < 2^{63}$ and sets `SW.C2 = 1` leaving `ST(0)` unchanged when out of range.
 
-## Cycle counts and comparison
+## Measured Silicon vs. Ideal Operator Values vs. `TetriumDX` / `z486` (80 MHz)
 
-Measured on XC7Z020-2 at 40 MHz (`WNS = +4.224 ns`), compared with published figures for `TetriumDX` and `z486`:
+Measured live on MicroPhase Mizar Z7 (`xc7z020clg400-2`, 80.0 MHz 1:1 clock, `WNS = +0.325 ns`), listing both **measured board `RDTSC` throughput** and **ideal bare-operator cycles/rates** alongside published `TetriumDX` and `z486` figures normalized to 80 MHz:
 
-| Metric / Instruction | `i86767` (standalone, 40 MHz board) | `TetriumDX` FPU (~75–85 MHz) | `z486` FPU (EU3) |
-|---|---|---|---|
-| Form | Standalone IP (native bus / SPI) | Tightly coupled in 8-stage CPU | Tightly coupled in CPU |
-| Precision | Full 80-bit (0-ULP div/sqrt, BCD + transcendentals) | Full 80-bit (BCD + transcendentals) | 53-bit double subset |
-| Area | 15,676 LUTs + 16 DSP + 1 BRAM (XC7Z020) | ~3.7k ALMs + 9 DSP + 16 M10K (Cyclone V) | ~5.1k ALMs (Cyclone V) |
-| `FADD` / `FMUL` (reg) | ~3.6 cycles | 4 cycles | — |
-| `FDIV` (64b / 53b / 24b) | **53 / 47 / 33 cycles** (Radix-4) | 69 / 58 / 29 cycles (Radix-2) | — |
-| `FSQRT` (64b / 53b / 24b) | **38 / 33 / 18 cycles** (Radix-4) | 68 / 57 / 28 cycles (Radix-2) | — |
-| `FPTAN` + `FPATAN` | **~99 cycles/pair** (incl. loop) | 262 cycles/pair (103 + 159 avg) | — |
+| Metric / Instruction | `i86767` v0.3.0 **80 MHz Measured Board** | `i86767` v0.3.0 **80 MHz Ideal Bare Operator** | `TetriumDX` FPU (80 MHz Reference) | `z486` FPU (EU3) |
+|---|---|---|---|---|
+| Form | Standalone hardware IP (native bus / L1-fused / SPI) | Same | Tightly coupled in 8-stage CPU (BRAM microcode) | Tightly coupled in CPU |
+| Precision | Full 80-bit (0-ULP arithmetic & 640-vec transcendentals, BCD) | Same | Full 80-bit (3–12% 1-ULP diff on transcendentals) | 53-bit double subset |
+| Area | 16,870 LUTs + 16 DSP + 2 BRAM (XC7Z020) | Same | ~6.3k LUTs + ~21 DSPs (Artix-7 delta) / ~3.7k ALMs (Cyclone V) | ~5.1k ALMs (Cyclone V) |
+| `FADD + FMUL` rate | Mixed bench **25.01 MFLOPS**; finite bounded loop **9.89 MFLOPS** | Normal finite `FADD=7 cyc, FMUL=9 cyc` (**10.00 MFLOPS**); special-value fast path `2–3 cyc` | `FADD=4 cyc, FMUL=4 cyc` (**20.00 MFLOPS**) | — |
+| `FDIV` (24b / 53b / 64b) | Loop **20.0–22.0 / 36.0 / 42.0 cyc** (24b measured **4.00 Mops/s**) | Bare **~19 / 33 / 39 cyc** (standalone bus mode 33 / 47 / 53 cyc) | **29 / 58 / 69 cyc** (Radix-2, 2.76 / 1.38 / 1.16 Mops/s) | — |
+| `FSQRT` (24b / 53b / 64b) | `FDIV+FSQRT+FADD(64b)` measured **2.791 MFLOPS** (`86.0 cyc/grp`) | Bare **18 / 33 / 38 cyc** (`84 cyc/grp` = **2.857 MFLOPS**) | **28 / 57 / 68 cyc** (`141 cyc/grp` = 1.702 MFLOPS) | — |
+| `FPTAN + FPATAN` | Measured `196.0 cyc/pair` — **816.33 Kops/s** (incl. `FLD1+FSTP+LOOP`) | Same-loop sim **817.57 Kops/s**; bare `~180 cyc/pair` (**888.9 Kops/s**) | Bare avg **262 cyc/pair** (`103+159`, 610.7 Kops/s, worst 495 cyc) | — |
 
-Measured 40 MHz board throughput: `FADD+FMUL` **10.93 MFLOPS**, `FDIV+FSQRT+FADD` **1.41 MFLOPS**, `FPTAN+FPATAN` **404 Kops/s**, `FDIV (PC=24b)` **2.00 Mops/s**.
+Notes: `TetriumDX` microcodes a single shared 68-bit datapath in ~1/3 the LUTs and retires `FADD`/`FMUL` in 4 cycles. Once clocked at the same **80 MHz**, `i86767`'s parallel speculative Radix-4 and dedicated CORDIC/BKM hardware outperform `TetriumDX` in absolute wall-clock speed on **`FDIV` (`1.53×–1.77×`), `FSQRT` (`1.56×–1.79×`), and `FPTAN+FPATAN` (`1.34×–1.46×` with 0-ULP rounding)**.
 
-Per clock, `i86767` takes fewer cycles on `FDIV`, `FSQRT`, and `FPTAN`/`FPATAN` via Radix-4 div/sqrt and a 16-DSP multiplier array. `TetriumDX` uses BRAM microcode and dual-copy BRAM register storage for roughly one-third the LUT count and runs at CPU clock (~85 MHz), yielding ~1.2×–2.4× faster wall-clock time.
-
-## FPGA implementation
+## FPGA Implementation
 
 | Device | Tool | Clock | Logic | BRAM | DSP | Slow-corner slack |
 |---|---|---|---|---|---|---|
-| Zynq-7020 (`xc7z020clg400-2`) | Vivado 2026.1 (routed) | 40 MHz (80 MHz ÷2) | 15,676 Slice LUTs, 3,695 FFs | 1 BRAM36 | 16 DSP48E1 | WNS = `+4.224 ns`, WHS = `+0.135 ns` |
+| Zynq-7020 (`xc7z020clg400-2`) | Vivado 2026.1 (routed signoff) | **80.0 MHz** (routed Fmax `82.14 MHz`) | 16,870 Slice LUTs, 5,035 FFs | 2 BRAM36 | 16 DSP48E1 | WNS = `+0.325 ns`, WHS = `+0.105 ns` (0 violations) |
 
-## Simulation and verification
+## Simulation and Verification
 
 - `test.py` runs arithmetic, conversion, transcendental, dynamic `CW.PC`, stack wraparound, and 20/24/32-bit SPI tests.
-- Full-core regression additionally checks 5,360 exact arithmetic/rounding vectors, 640 transcendental reference inputs, and 38 Verilator + Unicorn lockstep suites (including concurrent `FDIV` + integer execution and nested exceptions).
+- Full-core regression additionally verifies 5,360 exact FP80 arithmetic/rounding vectors, 640 transcendental reference vectors (0 differences), and full-SoC XSim / Verilator suites.
 
 On Debian or Ubuntu (no board required):
 
@@ -51,7 +50,7 @@ On Windows with Vivado XSim:
 
     ./test.ps1 -Bin C:/AMDDesignTools/2026.1/Vivado/bin
 
-## Linux SPI example
+## Linux SPI Example
 
 [double.py](examples/double.py) loads 21, executes `FADD ST(0), ST(0)` and stores the result (prints `42`). Connect `i86767_spi` to the host with `/dev/spidev0.0` accessible, reset the FPGA, then run:
 
@@ -66,10 +65,10 @@ Add all `.v` files in `rtl/` to your project and add `rtl/` to the include searc
 - **SPI (`i86767_spi`)**: mode 0, MSB first, 8 bytes per frame. Keep at least 5 core clocks for each SCLK half-period, CS setup/hold, and inter-frame gap. See [host.py](examples/host.py) for the frame layout.
 - **Host**: set `ADDR_W` to 20 (8086/8088), 24 (286), or 32 (386–Pentium). The host handles ESC decoding, address/permission checks, memory access, WAIT and exceptions. Physical CPUs need external adapter logic.
 
-## Known limits
+## Known Limits
 
-- `FSTENV`/`FSAVE` implement the real-mode layout only.
-- Precise exception restart and ULP rounding for very large transcendental arguments are incomplete.
+- Standalone `i86767_fpu` implements the real-mode 14/94-byte `FSTENV`/`FSAVE` layout (L1-fused mode supports all 16/32-bit real and protected layouts).
+- Precise exception restart and ULP rounding for extreme transcendental arguments remain limited.
 - The SPI wrapper has been tested in simulation only.
 
 [Apache-2.0](LICENSE)

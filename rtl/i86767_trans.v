@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// i86767_trans.v - 80-bit Hardware Transcendental Engine for i8087
+// i86767_trans.v - 80-bit Hardware Transcendental Engine for i86767
 // Implements FPTAN, FPATAN, F2XM1, FYL2X, FYL2XP1 using 64-step CORDIC & BKM
 `timescale 1ns/1ps
 
@@ -46,19 +46,20 @@ localparam [2:0]
 // Convert unsigned Q4.64 magnitude + sign to canonical FP80 (round-to-nearest-even)
 function automatic [79:0] q64_round(input sign, input [67:0] norm, input [6:0] lz);
     reg [63:0] sig64;
-    reg [64:0] rnd;
+    reg [64:0] rnd_inc, rnd;
     reg        g, r, inc;
     reg signed [16:0] exp_v;
     begin
         if (norm == 68'd0) begin
             q64_round = {sign, 79'd0};
         end else begin
-            exp_v = 17'sd16386 - $signed({10'd0, lz});
-            sig64 = norm[67:4];
-            g = norm[3];
-            r = |norm[2:0];
-            inc = g & (r | sig64[0]);
-            rnd = {1'b0, sig64} + {64'd0, inc};
+            exp_v   = 17'sd16386 - $signed({10'd0, lz});
+            sig64   = norm[67:4];
+            rnd_inc = {1'b0, sig64} + 65'd1;
+            g       = norm[3];
+            r       = |norm[2:0];
+            inc     = g & (r | sig64[0]);
+            rnd     = inc ? rnd_inc : {1'b0, sig64};
             if (rnd[64]) begin
                 exp_v = exp_v + 17'sd1;
                 sig64 = {1'b1, rnd[63:1]};
@@ -144,7 +145,7 @@ reg [6:0]  cnt;
 
 // Internal Q4.64 / Q8.64 registers (signed 72-bit for extra guard bits)
 reg signed [71:0] cx, cy, cz;
-reg [67:0] bkm_m, bkm_acc;
+reg [67:0] bkm_m, bkm_acc, bkm_rem;
 reg        res_sign;
 reg        tan_invert;
 reg [1:0]  trig_quad;
@@ -260,6 +261,7 @@ always @(posedge clk) begin
         cz         <= 72'sd0;
         bkm_m      <= 68'd0;
         bkm_acc    <= 68'd0;
+        bkm_rem    <= 68'd0;
         res_sign   <= 1'b0;
         tan_invert <= 1'b0;
         trig_quad  <= 2'd0;
@@ -447,6 +449,7 @@ always @(posedge clk) begin
                     end else begin : blk_log_init
                         div_exp <= ((ua_exp == 15'd0) ? 17'sd1 : {2'b00, ua_exp}) - 17'sd16383;
                         bkm_m   <= {3'b000, ua_sig, 1'b0};
+                        bkm_rem <= 68'h2_00000000_00000000 - {3'b000, ua_sig, 1'b0};
                         bkm_acc <= 68'd0;
                         idx     <= 6'd0;
                         state   <= ua_sig[63] ? T_LOG_LOOP : T_PK_NORM;
@@ -596,7 +599,8 @@ always @(posedge clk) begin
                     bkm_m   <= {bkm_m[66:0], 1'b0};
                     div_exp <= div_exp - 17'sd1;
                 end else begin
-                    state <= T_LOG_LOOP;
+                    bkm_rem <= 68'h2_00000000_00000000 - bkm_m;
+                    state   <= T_LOG_LOOP;
                 end
             end else begin
                 if (!bkm_m[67]) begin
@@ -608,8 +612,9 @@ always @(posedge clk) begin
                         div_exp <= div_exp - 17'sd1;
                     end
                 end else begin
-                    bkm_m <= bkm_m >> 3;
-                    state <= T_LOG_LOOP;
+                    bkm_m   <= bkm_m >> 3;
+                    bkm_rem <= 68'h2_00000000_00000000 - (bkm_m >> 3);
+                    state   <= T_LOG_LOOP;
                 end
             end
         end
@@ -711,10 +716,11 @@ always @(posedge clk) begin
         end
 
         T_LOG_LOOP: begin : blk_log_step
-            reg [67:0] m_try;
-            m_try = bkm_m + bkm_m_sh;
-            if (m_try <= 68'h2_00000000_00000000) begin
-                bkm_m   <= m_try;
+            reg [68:0] rem_try;
+            rem_try = {1'b0, bkm_rem} - {1'b0, bkm_m_sh};
+            if (!rem_try[68]) begin
+                bkm_rem <= rem_try[67:0];
+                bkm_m   <= bkm_m + bkm_m_sh;
                 bkm_acc <= bkm_acc + log2_lut68;
             end
             if (idx == 6'd63) begin
